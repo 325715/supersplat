@@ -1,6 +1,6 @@
-import { Vec3, Quat } from 'playcanvas';
+import type { Vec3, Quat } from 'playcanvas';
 
-import { Events } from './events';
+import type { Events } from './events';
 import { Transform } from './transform';
 
 // stores the transform pivot location in world space
@@ -16,7 +16,6 @@ class Pivot {
     end: () => void;
 
     constructor(events: Events) {
-
         this.place = (transform: Transform) => {
             if (!this.transform.equals(transform)) {
                 this.transform.copy(transform);
@@ -51,35 +50,11 @@ class Pivot {
     }
 }
 
-type PivotOrigin = 'center' | 'boundCenter';
-
 const registerPivotEvents = (events: Events) => {
     const pivot = new Pivot(events);
 
     events.function('pivot', () => {
         return pivot;
-    });
-
-    // pivot mode
-    let origin: PivotOrigin = 'center';
-
-    const setOrigin = (o: PivotOrigin) => {
-        if (o !== origin) {
-            origin = o;
-            events.fire('pivot.origin', origin);
-        }
-    };
-
-    events.function('pivot.origin', () => {
-        return origin;
-    });
-
-    events.on('pivot.setOrigin', (o: PivotOrigin) => {
-        setOrigin(o === 'center' ? 'center' : 'boundCenter');
-    });
-
-    events.on('pivot.toggleOrigin', () => {
-        setOrigin(origin === 'center' ? 'boundCenter' : 'center');
     });
 };
 

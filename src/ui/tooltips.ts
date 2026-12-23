@@ -1,13 +1,21 @@
-import { Container, Element, Label } from '@playcanvas/pcui';
+import type { ContainerArgs, Element } from '@playcanvas/pcui';
+import { Container, Label } from '@playcanvas/pcui';
 
 type Direction = 'left' | 'right' | 'top' | 'bottom';
 
+// Tooltip text may be a static string or a resolver. A resolver is evaluated
+// each time the tooltip is shown, so localized tooltips always reflect the
+// current language without any language-change listener.
+type TooltipText = string | (() => string);
+
 class Tooltips extends Container {
-    register: (target: Element, text: string, direction?: Direction) => void;
+    register: (target: Element, text: TooltipText, direction?: Direction) => void;
     unregister: (target: Element) => void;
+    // hide the tooltip now, for a control that opens something where it shows
+    hide: () => void;
     destroy: () => void;
 
-    constructor(args: any = {}) {
+    constructor(args: ContainerArgs = {}) {
         args = {
             ...args,
             class: 'tooltips',
@@ -16,19 +24,37 @@ class Tooltips extends Container {
 
         super(args);
 
+        // a tooltip is one line, or a name line over a description when its
+        // text holds a newline
+        const title = new Label({
+            class: 'tooltips-title'
+        });
+
         const text = new Label({
             class: 'tooltips-content'
         });
 
+        this.append(title);
         this.append(text);
 
-        const targets = new Map<Element, any>();
+        const targets = new Map<Element, { dom: HTMLElement; enter: () => void; leave: () => void }>();
         const style = this.dom.style;
-        let timer: number = 0;
+        let timer = 0;
 
-        this.register = (target: Element, textString: string, direction: Direction = 'bottom') => {
+        this.hide = () => {
+            if (timer >= 0) {
+                clearTimeout(timer);
+                timer = -1;
+            }
+            style.display = 'none';
+        };
 
+        this.register = (target: Element, textString: TooltipText, direction: Direction = 'bottom') => {
             const activate = () => {
+                // the target may have been destroyed while the show timer ran
+                if (!target.dom) {
+                    return;
+                }
                 const rect = target.dom.getBoundingClientRect();
                 const midx = Math.floor((rect.left + rect.right) * 0.5);
                 const midy = Math.floor((rect.top + rect.bottom) * 0.5);
@@ -56,7 +82,11 @@ class Tooltips extends Container {
                         break;
                 }
 
-                text.text = textString;
+                const full = typeof textString === 'function' ? textString() : textString;
+                const newline = full.indexOf('\n');
+                title.hidden = newline === -1;
+                title.text = newline === -1 ? '' : full.slice(0, newline);
+                text.text = newline === -1 ? full : full.slice(newline + 1);
                 // inline-block so max-width / wrapping in SCSS apply (inline
                 // would stay one long line).
                 style.display = 'inline-block';
@@ -111,14 +141,16 @@ class Tooltips extends Container {
                 this.unregister(target);
             });
 
-            targets.set(target, { enter, leave });
+            // keep our own dom reference: pcui nulls target.dom before firing
+            // 'destroy', so unregister cannot read it from the target
+            targets.set(target, { dom: target.dom, enter, leave });
         };
 
         this.unregister = (target: Element) => {
             const value = targets.get(target);
             if (value) {
-                target.dom.removeEventListener('pointerenter', value.enter);
-                target.dom.removeEventListener('pointerleave', value.leave);
+                value.dom.removeEventListener('pointerenter', value.enter);
+                value.dom.removeEventListener('pointerleave', value.leave);
                 targets.delete(target);
             }
         };

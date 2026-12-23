@@ -1,24 +1,30 @@
+import type { GraphicsDevice, RenderTarget, ScopeSpace, Shader } from 'playcanvas';
 import {
+    BUFFERUSAGE_COPY_DST,
     SEMANTIC_POSITION,
     drawQuadWithShader,
     BoundingBox,
-    GraphicsDevice,
-    RenderTarget,
-    ScopeSpace,
-    Shader,
     ShaderUtils,
-    BlendState
+    BlendState,
+    StorageBuffer
 } from 'playcanvas';
+
+import type { CameraFrame } from '../camera';
+import { fragmentShader as blitFragmentShader, vertexShader as blitVertexShader } from '../shaders/blit-shader';
+import type { Splat } from '../splat';
 
 import { BufferPool } from './buffer-pool';
 import { CalcBound } from './calc-bound';
-import { CalcHistogram, CalcHistogramOptions } from './calc-histogram';
-import { CalcPositions } from './calc-positions';
-import { Intersect, IntersectOptions } from './intersect';
-import { SelectByRange, SelectByRangeOptions } from './select-by-range';
-import { Splat } from '../splat';
+import type { CalcHistogramOptions } from './calc-histogram';
+import { CalcHistogram } from './calc-histogram';
+import { ColorMatch } from './color-match';
+import type { IntersectOptions } from './intersect';
+import { Intersect } from './intersect';
+import type { SelectByRangeOptions } from './select-by-range';
+import { SelectByRange } from './select-by-range';
+import type { SplatValueOptions } from './splat-value-compute';
 
-const resolve = (scope: ScopeSpace, values: any) => {
+const resolve = (scope: ScopeSpace, values: Record<string, unknown>) => {
     for (const key in values) {
         scope.resolve(key).setValue(values[key]);
     }
@@ -39,8 +45,8 @@ class DataProcessor {
     // instances
     private intersectImpl: Intersect;
     private calcBoundImpl: CalcBound;
-    private calcPositionsImpl: CalcPositions;
     private calcHistogramImpl: CalcHistogram;
+    private colorMatchImpl: ColorMatch;
     private selectByRangeImpl: SelectByRange;
 
     constructor(device: GraphicsDevice) {
@@ -51,33 +57,23 @@ class DataProcessor {
             attributes: {
                 vertex_position: SEMANTIC_POSITION
             },
-            vertexGLSL: `
-                attribute vec2 vertex_position;
-                void main(void) {
-                    gl_Position = vec4(vertex_position, 0.0, 1.0);
-                }
-            `,
-            fragmentGLSL: `
-                uniform sampler2D colorTex;
-                void main(void) {
-                    ivec2 texel = ivec2(gl_FragCoord.xy);
-                    gl_FragColor = texelFetch(colorTex, texel, 0);
-                }
-            `
+            vertexWGSL: blitVertexShader,
+            fragmentWGSL: blitFragmentShader
         });
 
         // create instances
         this.intersectImpl = new Intersect(device);
         this.calcBoundImpl = new CalcBound(device);
-        this.calcPositionsImpl = new CalcPositions(device);
         this.calcHistogramImpl = new CalcHistogram(device);
+        this.colorMatchImpl = new ColorMatch(device);
         this.selectByRangeImpl = new SelectByRange(device);
     }
 
-    // calculate the intersection of a mask canvas with splat centers.
+    // calculate the intersection of a mask canvas with splat centers. frame is
+    // the gesture-time camera for the screen-space modes (see Intersect.run).
     // returns an owned mask buffer the caller must release via releaseMask().
-    intersect(options: IntersectOptions, splat: Splat) {
-        return this.intersectImpl.run(options, splat, this.bufferPool);
+    intersect(options: IntersectOptions, splat: Splat, frame?: CameraFrame) {
+        return this.intersectImpl.run(options, splat, this.bufferPool, frame);
     }
 
     // use gpu to calculate both selected and visible bounds in a single pass
@@ -85,14 +81,27 @@ class DataProcessor {
         return this.calcBoundImpl.run(splat, selectionBound, localBound);
     }
 
-    // calculate world-space splat positions
-    calcPositions(splat: Splat) {
-        return this.calcPositionsImpl.run(splat);
+    // Bounds for a query mask without changing selection or history. The
+    // caller owns a command slot, just as for calcBound and intersect.
+    async calcMaskBound(splat: Splat, mask: Uint8Array): Promise<BoundingBox> {
+        const flags = new Uint8Array(Math.max(4, Math.ceil(mask.length / 4) * 4));
+        for (let i = 0; i < splat.instances.count; i++) flags[i] = mask[i] === 255 ? 1 : 0;
+        const buffer = new StorageBuffer(this.device, flags.byteLength, BUFFERUSAGE_COPY_DST);
+        try {
+            buffer.write(0, flags, 0, flags.byteLength);
+            const bound = new BoundingBox();
+            await this.calcBoundImpl.run(splat, bound, new BoundingBox(), buffer);
+            const world = new BoundingBox();
+            world.setFromTransformedAabb(bound, splat.worldTransform);
+            return world;
+        } finally {
+            buffer.destroy();
+        }
     }
 
     // calculate histogram (bin counts + min/max) entirely on GPU
-    calcHistogram(splat: Splat, mode: number, options?: CalcHistogramOptions) {
-        return this.calcHistogramImpl.run(splat, mode, options);
+    calcHistogram(splat: Splat, mode: number, options?: CalcHistogramOptions, range?: [number, number]) {
+        return this.calcHistogramImpl.run(splat, mode, options, range);
     }
 
     // compute a per-splat byte mask (255 = in range and visible, 0 = not) for
@@ -103,17 +112,29 @@ class DataProcessor {
         return this.selectByRangeImpl.run(splat, mode, options, this.bufferPool);
     }
 
-    // release a mask buffer returned by intersect() or selectByRange() back to
-    // the pool so subsequent calls can reuse it without re-allocating.
+    // compare final, view-dependent splat colors on the GPU and return an
+    // owned per-splat byte mask the caller must release via releaseMask().
+    colorMatch(splat: Splat, index: number, threshold: number, options: SplatValueOptions) {
+        return this.colorMatchImpl.run(splat, index, threshold, options, this.bufferPool);
+    }
+
+    // release a mask buffer returned by intersect(), selectByRange() or
+    // colorMatch() so subsequent calls can reuse it without re-allocating.
     releaseMask(mask: Uint8Array) {
         this.bufferPool.release(mask);
     }
 
-    copyRt(source: RenderTarget, dest: RenderTarget) {
+    // overdraw: the source holds an overdraw frame's fragment counts, so resolve
+    // them through the heat ramp as the final blit would have (captures run
+    // with the final blit disabled)
+    copyRt(source: RenderTarget, dest: RenderTarget, overdraw = false) {
         const { device } = this;
 
         resolve(device.scope, {
-            colorTex: source.colorBuffer
+            srcTexture: source.colorBuffer,
+            // straight 1:1 copy, no upscale
+            blitScale: [1, 1],
+            overdraw: overdraw ? 1 : 0
         });
 
         device.setBlendState(BlendState.NOBLEND);
@@ -123,4 +144,4 @@ class DataProcessor {
 
 export { DataProcessor };
 export type { IntersectOptions, CalcHistogramOptions, SelectByRangeOptions };
-export { MaskOptions, RectOptions, SphereOptions, BoxOptions } from './intersect';
+export { MaskOptions, RectOptions, SphereOptions, BoxOptions, SphereBrushOptions } from './intersect';

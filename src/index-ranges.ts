@@ -1,7 +1,7 @@
 // High bit flags a single index entry (1 uint32) vs a range pair [start, count] (2 uint32s).
 // This limits index values to 2^31 - 1, which is sufficient for any practical gaussian count.
 const SINGLE_BIT = 0x80000000;
-const INDEX_MASK = 0x7FFFFFFF;
+const INDEX_MASK = 0x7fffffff;
 
 // Emit a run of contiguous indices to the ranges array.
 const emit = (ranges: number[], start: number, count: number) => {
@@ -17,7 +17,7 @@ const emit = (ranges: number[], start: number, count: number) => {
  * that tests whether a given index is in the set. Must be called with strictly increasing
  * values of i (as IndexRanges.fromPredicate guarantees).
  */
-const sortedPredicate = (sortedIds: Uint32Array): (i: number) => boolean => {
+const sortedPredicate = (sortedIds: Uint32Array): ((i: number) => boolean) => {
     let cursor = 0;
     return (i: number) => {
         if (cursor < sortedIds.length && sortedIds[cursor] === i) {
@@ -66,6 +66,38 @@ class IndexRanges {
     /** Whether there are no indices. */
     get empty() {
         return this.data.length === 0;
+    }
+
+    /** Total number of indices. */
+    get count() {
+        const { data } = this;
+        let total = 0;
+        let r = 0;
+        while (r < data.length) {
+            if (data[r] & SINGLE_BIT) {
+                total += 1;
+                r += 1;
+            } else {
+                total += data[r + 1];
+                r += 2;
+            }
+        }
+        return total;
+    }
+
+    /** Iterate each contiguous run, in ascending order. */
+    forEachRun(fn: (start: number, count: number) => void) {
+        const { data } = this;
+        let r = 0;
+        while (r < data.length) {
+            if (data[r] & SINGLE_BIT) {
+                fn(data[r] & INDEX_MASK, 1);
+                r += 1;
+            } else {
+                fn(data[r], data[r + 1]);
+                r += 2;
+            }
+        }
     }
 
     /** Iterate each index. */

@@ -1,6 +1,14 @@
-import { EventHandle } from 'playcanvas';
+import type { EventHandle } from 'playcanvas';
 
-import { Events } from './events';
+import type { Events } from './events';
+
+type TimelineData = Partial<{
+    frames: number;
+    frameRate: number;
+    frame: number;
+    smoothness: number;
+    loop: boolean;
+}>;
 
 /**
  * Register global timeline events.
@@ -11,12 +19,49 @@ const registerTimelineEvents = (events: Events) => {
     let frames = 180;
     let frameRate = 30;
     let smoothness = 1;
+    let loop = true;
+
+    // current frame
+    let frame = 0;
+    // the playhead's animation time: fractional during playback, and kept when
+    // it pauses, where the camera stays posed
+    let playheadTime = 0;
+
+    const setFrame = (value: number) => {
+        playheadTime = value;
+        if (value !== frame) {
+            frame = value;
+            events.fire('timeline.frame', frame);
+        }
+    };
+
+    events.function('timeline.frame', () => {
+        return frame;
+    });
+
+    events.function('timeline.time', () => {
+        return playheadTime;
+    });
+
+    // whoever poses the scene at a time (playback, video export) moves the playhead there
+    events.on('timeline.time', (time: number) => {
+        playheadTime = time;
+    });
+
+    events.on('timeline.setFrame', (value: number) => {
+        setFrame(value);
+    });
 
     // frames
 
     const setFrames = (value: number) => {
         if (value !== frames) {
             frames = value;
+            // clamp a stranded playhead before announcing the new length so
+            // 'timeline.frames' listeners observe a consistent frame/frames pair
+            if (frame >= frames) {
+                setFrame(frames - 1);
+            }
             events.fire('timeline.frames', frames);
         }
     };
@@ -63,35 +108,44 @@ const registerTimelineEvents = (events: Events) => {
         setSmoothness(value);
     });
 
-    // current frame
-    let frame = 0;
+    // loop
 
-    const setFrame = (value: number) => {
-        if (value !== frame) {
-            frame = value;
-            events.fire('timeline.frame', frame);
+    const setLoop = (value: boolean) => {
+        if (value !== loop) {
+            loop = value;
+            events.fire('timeline.loop', loop);
         }
     };
 
-    events.function('timeline.frame', () => {
-        return frame;
+    events.function('timeline.loop', () => {
+        return loop;
     });
 
-    events.on('timeline.setFrame', (value: number) => {
-        setFrame(value);
+    events.on('timeline.setLoop', (value: boolean) => {
+        setLoop(value);
     });
 
     // anim controls
     let animHandle: EventHandle = null;
 
     const play = () => {
+        // with loop off, playing from the last frame starts over from the first
+        if (!loop && frame >= frames - 1) {
+            setFrame(0);
+        }
         let time = frame;
 
         // handle application update tick
         animHandle = events.on('update', (dt: number) => {
-            time = (time + dt * frameRate) % frames;
+            time += dt * frameRate;
+            // with loop off, stop on the last frame instead of wrapping to the first
+            const end = !loop && time >= frames - 1;
+            time = loop ? time % frames : Math.min(time, frames - 1);
             setFrame(Math.floor(time));
             events.fire('timeline.time', time);
+            if (end) {
+                setPlaying(false);
+            }
         });
     };
 
@@ -104,6 +158,10 @@ const registerTimelineEvents = (events: Events) => {
     let playing = false;
 
     const setPlaying = (value: boolean) => {
+        // a single frame without looping has nothing to play
+        if (value && !loop && frames <= 1) {
+            return;
+        }
         if (value !== playing) {
             playing = value;
             events.fire('timeline.playing', playing);
@@ -138,13 +196,14 @@ const registerTimelineEvents = (events: Events) => {
 
     // Key navigation - delegates to active track's keys
     const skipToKey = (dir: 'forward' | 'back') => {
-        const keys = events.invoke('track.keys') as number[] ?? [];
+        // ignore keys beyond the end of the timeline - they don't play
+        const keys = ((events.invoke('track.keys') as number[]) ?? []).filter((k) => k < frames);
 
         if (keys.length > 0) {
             const orderedKeys = keys.slice().sort((a, b) => a - b);
             const l = orderedKeys.length;
 
-            const nextKeyIndex = orderedKeys.findIndex(k => (dir === 'back' ? k >= frame : k > frame));
+            const nextKeyIndex = orderedKeys.findIndex((k) => (dir === 'back' ? k >= frame : k > frame));
 
             if (nextKeyIndex === -1) {
                 setFrame(orderedKeys[dir === 'back' ? l - 1 : 0]);
@@ -176,22 +235,26 @@ const registerTimelineEvents = (events: Events) => {
             frames,
             frameRate,
             frame,
-            smoothness
+            smoothness,
+            loop
         };
     });
 
-    events.function('docDeserialize.timeline', (data: any = {}) => {
+    events.function('docDeserialize.timeline', (data: TimelineData = {}) => {
         // Set values
         frames = data.frames ?? 180;
         frameRate = data.frameRate ?? 30;
         frame = data.frame ?? 0;
+        playheadTime = frame;
         smoothness = data.smoothness ?? 1;
+        loop = data.loop ?? true;
 
         // Fire events to update UI (always fire to ensure rebuild)
         events.fire('timeline.frames', frames);
         events.fire('timeline.frameRate', frameRate);
         events.fire('timeline.frame', frame);
         events.fire('timeline.smoothness', smoothness);
+        events.fire('timeline.loop', loop);
     });
 };
 

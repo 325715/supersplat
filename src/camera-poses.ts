@@ -1,15 +1,36 @@
 import { Vec3 } from 'playcanvas';
 
 import { CubicSpline } from './anim/spline';
-import { AnimTrack } from './anim-track';
-import { Events } from './events';
+import type { AnimTrack } from './anim-track';
+import type { Events } from './events';
 
 type Pose = {
-    name: string,
-    frame: number,
-    position: Vec3,
-    target: Vec3,
-    fov?: number
+    name: string;
+    frame: number;
+    position: Vec3;
+    target: Vec3;
+    fov?: number;
+};
+
+// pose as stored in documents
+type PackedPose = {
+    name: string;
+    frame?: number;
+    position: number[];
+    target: number[];
+    fov?: number;
+};
+
+// the camera on the track at one frame
+type TrackPose = {
+    position: Vec3;
+    target: Vec3;
+    fov: number;
+};
+
+type PoseSet = {
+    name: string;
+    poses: PackedPose[];
 };
 
 /**
@@ -23,6 +44,8 @@ class CameraAnimTrack implements AnimTrack {
     private poses: Pose[] = [];
     private events: Events;
     private onTimelineChange: ((frame: number) => void) | null = null;
+    // the track's pose at a frame, without moving the camera; null without keys
+    private sample: ((frame: number) => TrackPose) | null = null;
 
     constructor(events: Events) {
         this.events = events;
@@ -45,6 +68,10 @@ class CameraAnimTrack implements AnimTrack {
             this.rebuildSpline();
         });
 
+        events.on('timeline.loop', () => {
+            this.rebuildSpline();
+        });
+
         // Clear track when scene is cleared
         events.on('scene.clear', () => {
             this.clear();
@@ -52,14 +79,14 @@ class CameraAnimTrack implements AnimTrack {
     }
 
     get keys(): readonly number[] {
-        return this.poses.map(p => p.frame);
+        return this.poses.map((p) => p.frame);
     }
 
     addKey(frame: number): boolean {
         const pose = this.events.invoke('camera.getPose');
         if (!pose) return false;
 
-        const existingIndex = this.poses.findIndex(p => p.frame === frame);
+        const existingIndex = this.poses.findIndex((p) => p.frame === frame);
 
         const newPose: Pose = {
             name: `camera_${this.poses.length}`,
@@ -82,7 +109,7 @@ class CameraAnimTrack implements AnimTrack {
     }
 
     removeKey(frame: number): boolean {
-        const index = this.poses.findIndex(p => p.frame === frame);
+        const index = this.poses.findIndex((p) => p.frame === frame);
         if (index === -1) return false;
         this.poses.splice(index, 1);
         this.rebuildSpline();
@@ -93,17 +120,17 @@ class CameraAnimTrack implements AnimTrack {
     moveKey(fromFrame: number, toFrame: number): boolean {
         if (fromFrame === toFrame) return false;
 
-        const index = this.poses.findIndex(p => p.frame === fromFrame);
+        const index = this.poses.findIndex((p) => p.frame === fromFrame);
         if (index === -1) return false;
 
         // Remove any existing pose at the target frame
-        const toIndex = this.poses.findIndex(p => p.frame === toFrame);
+        const toIndex = this.poses.findIndex((p) => p.frame === toFrame);
         if (toIndex !== -1) {
             this.poses.splice(toIndex, 1);
         }
 
         // Update the frame (re-find index since splice may have shifted it)
-        const movedIndex = this.poses.findIndex(p => p.frame === fromFrame);
+        const movedIndex = this.poses.findIndex((p) => p.frame === fromFrame);
         this.poses[movedIndex].frame = toFrame;
         this.rebuildSpline();
         this.events.fire('track.keyMoved', fromFrame, toFrame);
@@ -113,11 +140,11 @@ class CameraAnimTrack implements AnimTrack {
     copyKey(fromFrame: number, toFrame: number): boolean {
         if (fromFrame === toFrame) return false;
 
-        const source = this.poses.find(p => p.frame === fromFrame);
+        const source = this.poses.find((p) => p.frame === fromFrame);
         if (!source) return false;
 
         // Remove any existing pose at the target frame
-        const toIndex = this.poses.findIndex(p => p.frame === toFrame);
+        const toIndex = this.poses.findIndex((p) => p.frame === toFrame);
         if (toIndex !== -1) {
             this.poses.splice(toIndex, 1);
         }
@@ -139,6 +166,16 @@ class CameraAnimTrack implements AnimTrack {
         this.onTimelineChange?.(frame);
     }
 
+    /**
+     * The track's pose at a frame, leaving the camera where it is.
+     *
+     * @param frame - The frame, fractional between keys.
+     * @returns A new pose, or null when the track has no keys.
+     */
+    poseAt(frame: number): TrackPose | null {
+        return this.sample?.(frame) ?? null;
+    }
+
     clear(): void {
         this.poses.length = 0;
         this.onTimelineChange = null;
@@ -146,7 +183,7 @@ class CameraAnimTrack implements AnimTrack {
     }
 
     snapshot(): Pose[] {
-        return this.poses.map(p => ({
+        return this.poses.map((p) => ({
             name: p.name,
             frame: p.frame,
             position: p.position.clone(),
@@ -156,7 +193,7 @@ class CameraAnimTrack implements AnimTrack {
     }
 
     restore(snapshot: unknown): void {
-        this.poses = (snapshot as Pose[]).map(p => ({
+        this.poses = (snapshot as Pose[]).map((p) => ({
             name: p.name,
             frame: p.frame,
             position: p.position.clone(),
@@ -168,7 +205,7 @@ class CameraAnimTrack implements AnimTrack {
     }
 
     /**
-     * Add a pose directly (used for deserialization and legacy import).
+     * Add a pose directly (used for deserialization).
      */
     addPose(pose: Pose): void {
         if (pose.frame === undefined) {
@@ -177,7 +214,7 @@ class CameraAnimTrack implements AnimTrack {
 
         pose.fov ??= this.events.invoke('camera.fov') ?? 60;
 
-        const idx = this.poses.findIndex(p => p.frame === pose.frame);
+        const idx = this.poses.findIndex((p) => p.frame === pose.frame);
         if (idx !== -1) {
             this.poses[idx] = pose;
             this.rebuildSpline();
@@ -190,7 +227,7 @@ class CameraAnimTrack implements AnimTrack {
     }
 
     /**
-     * Get all poses (used for serialization and legacy consumers).
+     * Get all poses (used for serialization).
      */
     getPoses(): readonly Pose[] {
         return this.poses;
@@ -200,9 +237,13 @@ class CameraAnimTrack implements AnimTrack {
      * Load poses from serialized data.
      */
     loadPoses(posesData: Pose[]): void {
+        const defaultFov = this.events.invoke('camera.fov');
         this.poses.length = 0;
         posesData.forEach((pose) => {
-            this.poses.push(pose);
+            this.poses.push({
+                ...pose,
+                fov: pose.fov ?? defaultFov
+            });
         });
         this.rebuildSpline();
         this.events.fire('track.keysLoaded');
@@ -211,12 +252,14 @@ class CameraAnimTrack implements AnimTrack {
     private rebuildSpline(): void {
         const duration = this.events.invoke('timeline.frames');
         const smoothness = this.events.invoke('timeline.smoothness');
+        const loop = this.events.invoke('timeline.loop');
 
-        const orderedPoses = this.poses.slice()
-        .filter(a => a.frame < duration)
-        .sort((a, b) => a.frame - b.frame);
+        const orderedPoses = this.poses
+            .slice()
+            .filter((a) => a.frame < duration)
+            .sort((a, b) => a.frame - b.frame);
 
-        const times = orderedPoses.map(p => p.frame);
+        const times = orderedPoses.map((p) => p.frame);
         const points: number[] = [];
         for (let i = 0; i < orderedPoses.length; ++i) {
             const p = orderedPoses[i];
@@ -226,10 +269,22 @@ class CameraAnimTrack implements AnimTrack {
         }
 
         if (orderedPoses.length > 1) {
-            const spline = CubicSpline.fromPointsLooping(duration, times, points, smoothness);
+            // when not looping the spline clamps, holding the first/last pose
+            // beyond the outer keys instead of wrapping the end into the start
+            const spline = loop
+                ? CubicSpline.fromPointsLooping(duration, times, points, smoothness)
+                : CubicSpline.fromPoints(times, points, smoothness);
             const result: number[] = [];
             const pose = { position: new Vec3(), target: new Vec3(), fov: 0 };
 
+            this.sample = (frame: number) => {
+                spline.evaluate(frame, result);
+                return {
+                    position: new Vec3(result[0], result[1], result[2]),
+                    target: new Vec3(result[3], result[4], result[5]),
+                    fov: result[6]
+                };
+            };
             this.onTimelineChange = (frame: number) => {
                 spline.evaluate(frame, result);
                 pose.position.set(result[0], result[1], result[2]);
@@ -237,7 +292,17 @@ class CameraAnimTrack implements AnimTrack {
                 pose.fov = result[6];
                 this.events.fire('camera.setPose', pose, 0);
             };
+        } else if (orderedPoses.length === 1) {
+            // a single key can't form a spline; hold its pose at every frame
+            const p = orderedPoses[0];
+            const pose = { position: p.position.clone(), target: p.target.clone(), fov: p.fov };
+
+            this.sample = () => ({ position: pose.position.clone(), target: pose.target.clone(), fov: pose.fov });
+            this.onTimelineChange = () => {
+                this.events.fire('camera.setPose', pose, 0);
+            };
         } else {
+            this.sample = null;
             this.onTimelineChange = null;
         }
 
@@ -259,19 +324,23 @@ const registerCameraPosesEvents = (events: Events) => {
         return track;
     });
 
-    // Legacy support: expose poses
+    // expose poses
     events.function('camera.poses', () => {
         return track.getPoses();
     });
 
-    // Legacy support: add pose directly
-    events.on('camera.addPose', (pose: Pose) => {
-        track.addPose(pose);
+    // the track's pose at a frame without moving the camera (null without keys)
+    events.function('camera.trackPose', (frame: number) => {
+        return track.poseAt(frame);
+    });
+
+    events.on('camera.loadPoses', (poses: Pose[]) => {
+        track.loadPoses(poses);
     });
 
     // Serialization
 
-    events.function('docSerialize.poseSets', (): any[] => {
+    events.function('docSerialize.poseSets', (): PoseSet[] => {
         const pack3 = (v: Vec3) => [v.x, v.y, v.z];
         const poses = track.getPoses();
 
@@ -279,21 +348,23 @@ const registerCameraPosesEvents = (events: Events) => {
             return [];
         }
 
-        return [{
-            name: 'set0',
-            poses: poses.map((pose) => {
-                return {
-                    name: pose.name,
-                    frame: pose.frame,
-                    position: pack3(pose.position),
-                    target: pack3(pose.target),
-                    fov: pose.fov
-                };
-            })
-        }];
+        return [
+            {
+                name: 'set0',
+                poses: poses.map((pose) => {
+                    return {
+                        name: pose.name,
+                        frame: pose.frame,
+                        position: pack3(pose.position),
+                        target: pack3(pose.target),
+                        fov: pose.fov
+                    };
+                })
+            }
+        ];
     });
 
-    events.function('docDeserialize.poseSets', (poseSets: any[], documentCameraFov?: number) => {
+    events.function('docDeserialize.poseSets', (poseSets: PoseSet[], documentCameraFov?: number) => {
         if (!poseSets || poseSets.length === 0) {
             return;
         }
@@ -302,10 +373,10 @@ const registerCameraPosesEvents = (events: Events) => {
 
         const defaultFov = documentCameraFov ?? events.invoke('camera.fov') ?? 60;
 
-        const loadedPoses: Pose[] = poseSets[0].poses.map((docPose: any, index: number) => {
+        const loadedPoses: Pose[] = poseSets[0].poses.map((docPose, index) => {
             return {
                 name: docPose.name,
-                frame: docPose.frame ?? (index * fps),
+                frame: docPose.frame ?? index * fps,
                 position: new Vec3(docPose.position),
                 target: new Vec3(docPose.target),
                 fov: docPose.fov ?? defaultFov
@@ -316,4 +387,5 @@ const registerCameraPosesEvents = (events: Events) => {
     });
 };
 
+export type { TrackPose };
 export { registerCameraPosesEvents, CameraAnimTrack, Pose };

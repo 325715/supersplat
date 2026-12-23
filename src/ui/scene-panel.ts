@@ -1,12 +1,15 @@
-import { Container, Element, Label } from '@playcanvas/pcui';
+import { Container, Label } from '@playcanvas/pcui';
 
-import { Events } from '../events';
-import { localize } from './localization';
+import type { Events } from '../events';
+
+import type { ClipboardMenu } from './clipboard-menu';
+import { ColorPanel } from './color-panel';
+import { i18n } from './localization';
 import { SplatList } from './splat-list';
 import sceneImportSvg from './svg/import.svg';
 import sceneNewSvg from './svg/new.svg';
 import soloSvg from './svg/solo.svg';
-import { Tooltips } from './tooltips';
+import type { Tooltips } from './tooltips';
 import { Transform } from './transform';
 
 const createSvg = (svgString: string) => {
@@ -15,7 +18,7 @@ const createSvg = (svgString: string) => {
 };
 
 class ScenePanel extends Container {
-    constructor(events: Events, tooltips: Tooltips, args = {}) {
+    constructor(events: Events, tooltips: Tooltips, clipboardMenu: ClipboardMenu, args = {}) {
         args = {
             ...args,
             id: 'scene-panel',
@@ -39,9 +42,9 @@ class ScenePanel extends Container {
         });
 
         const sceneLabel = new Label({
-            text: localize('panel.scene-manager'),
             class: 'panel-header-label'
         });
+        i18n.bindText(sceneLabel, 'panel.scene');
 
         let soloActive = false;
 
@@ -84,9 +87,9 @@ class ScenePanel extends Container {
             events.invoke('doc.new');
         });
 
-        tooltips.register(soloToggle, localize('tooltip.scene.solo'), 'top');
-        tooltips.register(sceneImport, 'Import Scene', 'top');
-        tooltips.register(sceneNew, 'New Scene', 'top');
+        tooltips.register(soloToggle, () => i18n.t('tooltip.scene.solo'), 'top');
+        tooltips.register(sceneImport, () => i18n.t('tooltip.scene.import'), 'top');
+        tooltips.register(sceneNew, () => i18n.t('tooltip.scene.new'), 'top');
 
         const splatList = new SplatList(events);
 
@@ -95,31 +98,10 @@ class ScenePanel extends Container {
         });
         splatListContainer.append(splatList);
 
-        const transformHeader = new Container({
-            class: 'panel-header'
-        });
-
-        const transformIcon = new Label({
-            text: '\uE111',
-            class: 'panel-header-icon'
-        });
-
-        const transformLabel = new Label({
-            text: localize('panel.scene-manager.transform'),
-            class: 'panel-header-label'
-        });
-
-        transformHeader.append(transformIcon);
-        transformHeader.append(transformLabel);
-
         this.append(sceneHeader);
         this.append(splatListContainer);
-        this.append(transformHeader);
-        this.append(new Transform(events));
-        this.append(new Element({
-            class: 'panel-header',
-            height: 20
-        }));
+        this.append(new Transform(events, clipboardMenu));
+        this.append(new ColorPanel(events, clipboardMenu));
     }
 }
 

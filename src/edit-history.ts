@@ -1,16 +1,19 @@
-import { CommandQueue } from './command-queue';
-import { EditOp, MultiOp } from './edit-ops';
-import { Events } from './events';
-import { Splat } from './splat';
+import type { CommandQueue } from './command-queue';
+import type { EditOp } from './edit-ops';
+import { MultiOp } from './edit-ops';
+import type { CommandOptions } from './editor-command';
+import { checkCancelled } from './editor-command';
+import type { Events } from './events';
+import type { Splat } from './splat';
 
 // Check if an operation references a specific splat
 const opReferencesSplat = (op: EditOp, splat: Splat): boolean => {
     // Handle MultiOp by checking nested operations
     if (op instanceof MultiOp) {
-        return op.ops.some(nestedOp => opReferencesSplat(nestedOp, splat));
+        return op.ops.some((nestedOp) => opReferencesSplat(nestedOp, splat));
     }
     // Check for splat property on the operation
-    return (op as any).splat === splat;
+    return (op as EditOp & { splat?: Splat }).splat === splat;
 };
 
 class EditHistory {
@@ -27,9 +30,14 @@ class EditHistory {
         this.events = events;
         this.commandQueue = commandQueue;
 
+        // in-slot application for tasks that already own a command slot
+        // (CommandContext.apply); add() below is the queue entry for the rest
+        commandQueue.setEditApplier((editOp, suppressOp) => this._add(editOp, suppressOp));
+
         events.on('edit.undo', () => this.undo());
         events.on('edit.redo', () => this.redo());
         events.on('edit.add', (editOp: EditOp, suppressOp = false) => this.add(editOp, suppressOp));
+        events.on('edit.removeForShape', (shape: unknown) => this.removeForShape(shape));
     }
 
     private queue<T>(fn: () => T | Promise<T>): Promise<T> {
@@ -48,19 +56,21 @@ class EditHistory {
         return this.cursor < this.history.length;
     }
 
-    undo() {
+    undo(options?: CommandOptions) {
         return this.queue(async () => {
-            if (this.canUndo()) {
-                await this._undo();
-            }
+            checkCancelled(options);
+            const changed = this.canUndo();
+            if (changed) await this._undo();
+            return { changed, canUndo: this.canUndo(), canRedo: this.canRedo() };
         });
     }
 
-    redo(suppressOp = false) {
+    redo(suppressOp = false, options?: CommandOptions) {
         return this.queue(async () => {
-            if (this.canRedo()) {
-                await this._redo(suppressOp);
-            }
+            checkCancelled(options);
+            const changed = this.canRedo();
+            if (changed) await this._redo(suppressOp);
+            return { changed, canUndo: this.canUndo(), canRedo: this.canRedo() };
         });
     }
 
@@ -108,6 +118,33 @@ class EditHistory {
             });
             this.history = [];
             this.cursor = 0;
+            this.fireEvents();
+        });
+    }
+
+    // Remove all operations that reference a specific selection shape. Called
+    // when a shape tool deactivates: the volume is transient tool state, so
+    // its ops must not linger in history as steps that visibly change nothing.
+    // Shape ops are never nested inside MultiOp, so a flat scan suffices.
+    removeForShape(shape: unknown) {
+        return this.queue(() => {
+            let newCursor = 0;
+            const newHistory: EditOp[] = [];
+
+            for (let i = 0; i < this.history.length; i++) {
+                const op = this.history[i];
+                if ((op as EditOp & { shape?: unknown }).shape === shape) {
+                    op.destroy?.();
+                } else {
+                    newHistory.push(op);
+                    if (i < this.cursor) {
+                        newCursor++;
+                    }
+                }
+            }
+
+            this.history = newHistory;
+            this.cursor = newCursor;
             this.fireEvents();
         });
     }

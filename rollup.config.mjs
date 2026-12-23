@@ -4,7 +4,6 @@ import alias from '@rollup/plugin-alias';
 import image from '@rollup/plugin-image';
 import json from '@rollup/plugin-json';
 import resolve from '@rollup/plugin-node-resolve';
-import strip from '@rollup/plugin-strip';
 import terser from '@rollup/plugin-terser';
 import typescript from '@rollup/plugin-typescript';
 import autoprefixer from 'autoprefixer';
@@ -20,7 +19,9 @@ if (process.env.BUILD_TYPE === 'prod') {
 }
 // debug, profile, release
 const BUILD_TYPE = process.env.BUILD_TYPE || 'release';
-const ENGINE_DIR = path.resolve(`node_modules/playcanvas/build/playcanvas${BUILD_TYPE === 'debug' ? '.dbg' : ''}/src/index.js`);
+const ENGINE_DIR = path.resolve(
+    `node_modules/playcanvas/build/playcanvas${BUILD_TYPE === 'debug' ? '.dbg' : ''}/src/index.js`
+);
 const PCUI_DIR = path.resolve('node_modules/@playcanvas/pcui');
 const HREF = process.env.BASE_HREF || '';
 
@@ -30,10 +31,9 @@ const outputHeader = () => {
     const REGULAR_OUT = '\x1b[22m';
     const RESET_OUT = '\x1b[0m';
 
-    const title = [
-        'Building SuperSplat',
-        `type ${BOLD_OUT}${BUILD_TYPE}${REGULAR_OUT}`
-    ].map(l => `${BLUE_OUT}${l}`).join('\n');
+    const title = ['Building SuperSplat', `type ${BOLD_OUT}${BUILD_TYPE}${REGULAR_OUT}`]
+        .map((l) => `${BLUE_OUT}${l}`)
+        .join('\n');
     console.log(`${BLUE_OUT}${title}${RESET_OUT}\n`);
 };
 
@@ -51,7 +51,7 @@ const application = {
             targets: [
                 {
                     src: 'src/index.html',
-                    transform: (contents, filename) => {
+                    transform: (contents) => {
                         return contents.toString().replace('__BASE_HREF__', HREF);
                     }
                 },
@@ -59,13 +59,15 @@ const application = {
                 { src: 'static/images', dest: 'static' },
                 { src: 'static/icons', dest: 'static' },
                 { src: 'static/lib', dest: 'static' },
-                { src: 'static/locales', dest: 'static' },
-                { src: 'static/env/VertebraeHDRI_v1_512.png', dest: 'static/env' }
+                // the WebP decoder's wasm must match the JS glue bundled from
+                // splat-transform, so take it from the installed package
+                { src: 'node_modules/@playcanvas/splat-transform/lib/webp.wasm', dest: 'static/lib/webp' },
+                { src: 'static/locales', dest: 'static' }
             ]
         }),
         alias({
             entries: {
-                'playcanvas': ENGINE_DIR,
+                playcanvas: ENGINE_DIR,
                 '@playcanvas/pcui': PCUI_DIR
             }
         }),
@@ -80,17 +82,12 @@ const application = {
             runtime: sass,
             processor: (css) => {
                 return postcss([autoprefixer])
-                .process(css, { from: undefined })
-                .then(result => result.css);
+                    .process(css, { from: undefined })
+                    .then((result) => result.css);
             },
             fileName: 'index.css',
             includePaths: [`${PCUI_DIR}/dist`],
             watch: 'src/ui/scss'
-        }),
-        BUILD_TYPE === 'release' &&
-        strip({
-            include: ['**/*.ts'],
-            functions: ['Debug.exec']
         }),
         BUILD_TYPE !== 'debug' && terser()
     ],
@@ -98,24 +95,4 @@ const application = {
     cache: false
 };
 
-const serviceWorker = {
-    input: 'src/sw.ts',
-    output: {
-        dir: 'dist',
-        format: 'esm',
-        sourcemap: true
-    },
-    plugins: [
-        resolve(),
-        json(),
-        typescript()
-        // BUILD_TYPE !== 'debug' && terser()
-    ],
-    treeshake: 'smallest',
-    cache: false
-};
-
-export default [
-    application,
-    serviceWorker
-];
+export default application;

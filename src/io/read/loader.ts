@@ -2,23 +2,45 @@
  * Unified loader for all splat file formats using splat-transform.
  */
 
-import {
-    getInputFormat,
-    readFile,
-    sortMortonOrder,
-    Column,
-    ColumnType,
-    DataTable,
+import type {
+    ChunkData,
+    ChunkLayer,
+    ChunkSource,
+    ChunkSourceMetadata,
     Options,
     ReadFileSystem,
-    Transform,
-    ZipReadFileSystem
+    ReadRequest,
+    Transform
 } from '@playcanvas/splat-transform';
-import { GSplatData } from 'playcanvas';
+import { ZipReadFileSystem, getInputFormat, readFile, selectLod } from '@playcanvas/splat-transform';
 
 type LoadResult = {
-    gsplatData: GSplatData;
+    source: ChunkSource;
     transform: Transform;
+    // whether the consumer should Morton-order the gaussians. The loader no
+    // longer does this itself: computing the order needs every position, and
+    // reading them here would scan the file once more than the upload already
+    // does. EditorSplatResource orders during its single sweep instead.
+    reorder: boolean;
+};
+
+// invoked when a file contains multiple LODs. returns the LOD index to load,
+// or null to cancel the load.
+type PickLod = (lodCounts: readonly number[]) => Promise<number | null>;
+
+// maximum splat count considered reasonable to load, used to select a default
+// LOD level for multi-LOD formats (e.g. LCC)
+const LOD_MAX_SPLATS = 20_000_000;
+
+// pick the most detailed LOD under the splat limit, or the least detailed
+// when all levels exceed it
+const defaultLodIndex = (lodCounts: readonly number[]) => {
+    const candidates = lodCounts.map((count, index) => ({ count, index }));
+    const under = candidates.filter((c) => c.count < LOD_MAX_SPLATS);
+    if (under.length > 0) {
+        return under.reduce((a, b) => (b.count > a.count ? b : a)).index;
+    }
+    return candidates.reduce((a, b) => (b.count < a.count ? b : a)).index;
 };
 
 /**
@@ -26,134 +48,179 @@ type LoadResult = {
  */
 const defaultOptions: Options = {
     iterations: 10,
-    lodSelect: [0],
+    lodSelect: [],
     unbundled: false,
     lodChunkCount: 512,
     lodChunkExtent: 16
 };
 
 /**
- * Map splat-transform column types to GSplatData property types.
+ * Presents `parent` reordered by `order` (`order[row]` is the parent row that
+ * appears at `row`). `parent` and `order` are public so consumers doing bulk
+ * work (e.g. export) can compose the permutation with their own row selection
+ * and read the parent directly, instead of gathering through two levels.
  */
-const columnTypeToGSplatType = (colType: ColumnType | null): string => {
-    switch (colType) {
-        case 'int8': return 'char';
-        case 'uint8': return 'uchar';
-        case 'int16': return 'short';
-        case 'uint16': return 'ushort';
-        case 'int32': return 'int';
-        case 'uint32': return 'uint';
-        case 'float32': return 'float';
-        case 'float64': return 'double';
-        default: return 'float';
+class PermutedChunkSource implements ChunkSource {
+    readonly meta: ChunkSourceMetadata;
+
+    constructor(
+        readonly parent: ChunkSource,
+        readonly order: Uint32Array
+    ) {
+        this.meta = {
+            ...parent.meta,
+            numGaussians: order.length,
+            numLods: 1,
+            lodCounts: [order.length],
+            numChunks: [Math.ceil(order.length / parent.meta.chunkSize)]
+        };
+    }
+
+    read(request: ReadRequest): Promise<void> {
+        const target = {
+            position: request.position,
+            geometric: request.geometric,
+            color: request.color,
+            other: request.other
+        };
+        if ('indices' in request) {
+            const mapped = new Uint32Array(request.count);
+            for (let i = 0; i < request.count; ++i) {
+                mapped[i] = this.order[request.indices[request.indexOffset + i]];
+            }
+            return this.parent.read({
+                ...target,
+                indices: mapped,
+                indexOffset: 0,
+                count: mapped.length
+            });
+        }
+
+        const anyData = (request.position ?? request.geometric ?? request.color ?? request.other) as ChunkData;
+        const indexOffset = request.chunkIndex * this.meta.chunkSize;
+        return this.parent.read({
+            ...target,
+            indices: this.order,
+            indexOffset,
+            count: anyData.count
+        });
+    }
+
+    close(): Promise<void> {
+        return this.parent.close();
+    }
+}
+
+class OwnedChunkSource implements ChunkSource {
+    readonly meta: ChunkSourceMetadata;
+    private closed = false;
+
+    constructor(
+        private readonly parent: ChunkSource,
+        private readonly onClose: () => void | Promise<void>
+    ) {
+        this.meta = parent.meta;
+    }
+
+    read(request: ReadRequest): Promise<void> {
+        return this.parent.read(request);
+    }
+
+    async close(): Promise<void> {
+        if (this.closed) return;
+        this.closed = true;
+        try {
+            await this.parent.close();
+        } finally {
+            await this.onClose();
+        }
+    }
+}
+
+const selectFirst = async (sources: ChunkSource[], pickLod?: PickLod) => {
+    const first = sources[0];
+    for (let i = 1; i < sources.length; ++i) await sources[i].close();
+    if (first.meta.numLods <= 1) return first;
+
+    const lod = pickLod ? await pickLod(first.meta.lodCounts) : defaultLodIndex(first.meta.lodCounts);
+    if (lod === null) {
+        await first.close();
+        return null;
+    }
+    return new OwnedChunkSource(selectLod(first, lod), () => first.close());
+};
+
+const validateSplatSource = (source: ChunkSource): void => {
+    const required: ChunkLayer[] = ['position', 'geometric', 'color'];
+    const missing = required.filter((layer) => !source.meta.availableLayers.has(layer));
+    if (missing.length > 0) {
+        throw new Error(
+            `This file does not contain gaussian splatting data. The following layers are missing: ${missing.join(', ')}`
+        );
     }
 };
 
 /**
- * Convert a splat-transform DataTable to PlayCanvas GSplatData.
+ * Open a lazy ChunkSource and keep it alive for the lifetime of the loaded Splat.
+ * Returns null if the user cancels LOD selection.
  */
-const dataTableToGSplatData = (dataTable: DataTable): GSplatData => {
-    const properties = dataTable.columns.map((col: Column) => ({
-        type: columnTypeToGSplatType(col.dataType),
-        name: col.name,
-        storage: col.data,
-        byteSize: col.data.BYTES_PER_ELEMENT
-    }));
-
-    const gsplatData = new GSplatData([{
-        name: 'vertex',
-        count: dataTable.numRows,
-        properties
-    }]);
-
-    // Support loading 2D splats by adding scale_2 property with almost 0 scale
-    if (gsplatData.getProp('scale_0') && gsplatData.getProp('scale_1') && !gsplatData.getProp('scale_2')) {
-        const scale2 = new Float32Array(gsplatData.numSplats).fill(Math.log(1e-6));
-        gsplatData.addProp('scale_2', scale2);
-
-        // Place the new scale_2 property just after scale_1
-        const props = gsplatData.getElement('vertex').properties;
-        props.splice(props.findIndex((prop: any) => prop.name === 'scale_1') + 1, 0, props.splice(props.length - 1, 1)[0]);
-    }
-
-    return gsplatData;
-};
-
-/**
- * Load a file using splat-transform and convert to GSplatData.
- * @param filename - The filename to load
- * @param fileSystem - The file system to read from
- * @param skipReorder - Skip morton reordering (for files already in morton order or animation playback)
- */
-const loadGSplatData = async (filename: string, fileSystem: ReadFileSystem, skipReorder?: boolean): Promise<LoadResult> => {
+const loadSplatSource = async (
+    filename: string,
+    fileSystem: ReadFileSystem,
+    skipReorder?: boolean,
+    pickLod?: PickLod
+): Promise<LoadResult | null> => {
     const inputFormat = getInputFormat(filename);
     const lowerFilename = filename.toLowerCase();
+    let source: ChunkSource;
 
-    // Handle bundled SOG (.sog extension) - wrap with ZipReadFileSystem
     if (inputFormat === 'sog' && lowerFilename.endsWith('.sog')) {
-        const source = await fileSystem.createSource(filename);
-        const zipFs = new ZipReadFileSystem(source);
+        const archive = await fileSystem.createSource(filename);
+        const zipFs = new ZipReadFileSystem(archive);
         try {
-            const tables = await readFile({
+            const sources = await readFile({
                 filename: 'meta.json',
                 inputFormat: 'sog',
                 options: defaultOptions,
                 params: [],
                 fileSystem: zipFs
             });
-            return { gsplatData: dataTableToGSplatData(tables[0]), transform: tables[0].transform };
-        } finally {
+            const selected = await selectFirst(sources, pickLod);
+            if (!selected) {
+                zipFs.close();
+                return null;
+            }
+            source = new OwnedChunkSource(selected, () => zipFs.close());
+        } catch (err) {
             zipFs.close();
+            throw err;
         }
+    } else {
+        const sources = await readFile({
+            filename,
+            inputFormat,
+            options: defaultOptions,
+            params: [],
+            fileSystem
+        });
+        source = await selectFirst(sources, pickLod);
+        if (!source) return null;
     }
 
-    // Read the file using splat-transform
-    const tables = await readFile({
-        filename,
-        inputFormat,
-        options: defaultOptions,
-        params: [],
-        fileSystem
-    });
+    try {
+        validateSplatSource(source);
 
-    // Reorder data into morton order for better render performance.
-    // Skip reordering for:
-    // - SOG format (already in morton order)
-    // - Compressed PLY (already in morton order from write-compressed-ply)
-    // - When skipReorder is true (ssproj files are already ordered, animation frames need speed)
-    const isCompressedPly = lowerFilename.endsWith('.compressed.ply');
-    if (inputFormat !== 'sog' && !isCompressedPly && !skipReorder) {
-        const indices = new Uint32Array(tables[0].numRows);
-        for (let i = 0; i < indices.length; i++) {
-            indices[i] = i;
-        }
-        sortMortonOrder(tables[0], indices);
-        tables[0].permuteRowsInPlace(indices);
-    }
+        // SOG and compressed PLY are written in Morton order already; ssproj
+        // resources and animation frames ask to skip it (already ordered, or
+        // load speed matters more)
+        const isCompressedPly = lowerFilename.endsWith('.compressed.ply');
+        const reorder = inputFormat !== 'sog' && !isCompressedPly && !skipReorder;
 
-    // Convert to GSplatData (use first table, as most formats return single table)
-    // LCC may return multiple tables for different LOD levels - we use the first (highest detail)
-    return { gsplatData: dataTableToGSplatData(tables[0]), transform: tables[0].transform };
-};
-
-/**
- * Validate that GSplatData contains required properties.
- */
-const validateGSplatData = (gsplatData: GSplatData): void => {
-    const required = [
-        'x', 'y', 'z',
-        'scale_0', 'scale_1', 'scale_2',
-        'rot_0', 'rot_1', 'rot_2', 'rot_3',
-        'f_dc_0', 'f_dc_1', 'f_dc_2', 'opacity'
-    ];
-
-    const missing = required.filter(x => !gsplatData.getProp(x));
-    if (missing.length > 0) {
-        throw new Error(`This file does not contain gaussian splatting data. The following properties are missing: ${missing.join(', ')}`);
+        return { source, transform: source.meta.transform, reorder };
+    } catch (err) {
+        await source.close();
+        throw err;
     }
 };
 
-export {
-    loadGSplatData,
-    validateGSplatData
-};
+export { defaultLodIndex, loadSplatSource, PermutedChunkSource, validateSplatSource };

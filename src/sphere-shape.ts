@@ -4,6 +4,7 @@ import {
     BLENDMODE_ONE_MINUS_SRC_ALPHA,
     BLENDMODE_SRC_ALPHA,
     CULLFACE_FRONT,
+    SEMANTIC_POSITION,
     BlendState,
     BoundingBox,
     Entity,
@@ -12,7 +13,7 @@ import {
 } from 'playcanvas';
 
 import { Element, ElementType } from './element';
-import { Serializer } from './serializer';
+import type { Serializer } from './serializer';
 import { vertexShader, fragmentShader } from './shaders/sphere-shape-shader';
 
 const v = new Vec3();
@@ -37,14 +38,21 @@ class SphereShape extends Element {
     add() {
         const material = new ShaderMaterial({
             uniqueName: 'sphereShape',
-            vertexGLSL: vertexShader,
-            fragmentGLSL: fragmentShader
+            attributes: {
+                vertex_position: SEMANTIC_POSITION
+            },
+            vertexWGSL: vertexShader,
+            fragmentWGSL: fragmentShader
         });
         material.cull = CULLFACE_FRONT;
         material.blendState = new BlendState(
             true,
-            BLENDEQUATION_ADD, BLENDMODE_SRC_ALPHA, BLENDMODE_ONE_MINUS_SRC_ALPHA,
-            BLENDEQUATION_ADD, BLENDMODE_ONE, BLENDMODE_ONE_MINUS_SRC_ALPHA
+            BLENDEQUATION_ADD,
+            BLENDMODE_SRC_ALPHA,
+            BLENDMODE_ONE_MINUS_SRC_ALPHA,
+            BLENDEQUATION_ADD,
+            BLENDMODE_ONE,
+            BLENDMODE_ONE_MINUS_SRC_ALPHA
         );
         material.update();
 
@@ -64,7 +72,7 @@ class SphereShape extends Element {
     }
 
     destroy() {
-
+        // nothing to release
     }
 
     serialize(serializer: Serializer): void {
@@ -87,7 +95,11 @@ class SphereShape extends Element {
     updateBound() {
         bound.center.copy(this.pivot.getPosition());
         bound.halfExtents.set(this.radius, this.radius, this.radius);
-        this.scene.boundDirty = true;
+
+        // undo/redo can change the volume while it's not in the scene
+        if (this.scene) {
+            this.scene.boundDirty = true;
+        }
     }
 
     get worldBound(): BoundingBox | null {

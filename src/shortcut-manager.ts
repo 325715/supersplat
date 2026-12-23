@@ -1,7 +1,8 @@
 import { platform } from 'playcanvas';
 
-import { Events } from './events';
-import { Shortcuts, ShortcutBinding } from './shortcuts';
+import type { Events } from './events';
+import type { ShortcutBinding } from './shortcuts';
+import { Shortcuts } from './shortcuts';
 
 // Mac uses different symbols for modifier keys
 const isMac = platform.name === 'osx';
@@ -14,9 +15,8 @@ const defaultShortcuts: Record<string, ShortcutBinding> = {
     'camera.toggleControlMode': { keys: ['v'] },
 
     // Show
-    'camera.toggleOverlay': { keys: ['Tab'] },
-    'camera.toggleMode': { keys: ['m'] },
     'grid.toggleVisible': { keys: ['g'] },
+    'camera.toggleShowInfo': { keys: ['i'] },
     'select.hide': { keys: ['h'] },
     'select.unhide': { keys: ['h'], shift: 'required' },
 
@@ -34,15 +34,22 @@ const defaultShortcuts: Record<string, ShortcutBinding> = {
     'select.none': { keys: ['a'], ctrl: 'required', shift: 'required', capture: true },
     'select.invert': { keys: ['i'], ctrl: 'required' },
     'select.delete': { keys: ['Delete', 'Backspace'] },
+    'selection.toggleUseDepth': { keys: ['n'] },
+    'view.toggleMode': { keys: ['m'] },
+    'view.toggleEditView': { keys: ['Tab'] },
 
     // Tools
-    'tool.move': { keys: ['1'] },
-    'tool.rotate': { keys: ['2'] },
-    'tool.scale': { keys: ['3'] },
+    // 1/2/3 don't fire tool.move/rotate/scale directly: while a shape
+    // selection tool (box/sphere) is active they switch its gizmo mode
+    // instead of switching tools (see ToolManager)
+    'tool.moveShortcut': { keys: ['1'] },
+    'tool.rotateShortcut': { keys: ['2'] },
+    'tool.scaleShortcut': { keys: ['3'] },
     'tool.rectSelection': { keys: ['r'] },
     'tool.lassoSelection': { keys: ['l'] },
     'tool.polygonSelection': { keys: ['p'] },
     'tool.brushSelection': { keys: ['b'] },
+    'tool.sphereBrushSelection': { keys: ['b'], shift: 'required' },
     'tool.floodSelection': { keys: ['o'] },
     'tool.eyedropperSelection': { keys: ['e'], ctrl: 'required', capture: true },
     'tool.brushSelection.smaller': { keys: ['['], repeat: true },
@@ -55,6 +62,7 @@ const defaultShortcuts: Record<string, ShortcutBinding> = {
     'edit.redo': { keys: ['z'], ctrl: 'required', shift: 'required', repeat: true, capture: true },
     'dataPanel.toggle': { keys: ['d'], ctrl: 'required', capture: true },
     'timelinePanel.toggle': { keys: ['t'], ctrl: 'required', capture: true },
+    'scene.reexport': { keys: ['e'], ctrl: 'required', shift: 'required', capture: true },
 
     // Camera fly keys - use physical positions (codes) for WASD layout on non-QWERTY keyboards
     'camera.fly.forward': { codes: ['KeyW'], held: true, shift: 'optional', alt: 'optional' },

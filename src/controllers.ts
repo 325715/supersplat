@@ -1,6 +1,6 @@
 import { Vec3 } from 'playcanvas';
 
-import { Camera } from './camera';
+import type { Camera } from './camera';
 
 const fromWorldPoint = new Vec3();
 const toWorldPoint = new Vec3();
@@ -13,9 +13,11 @@ const dist = (x0: number, y0: number, x1: number, y1: number) => Math.sqrt((x1 -
 class PointerController {
     update: (deltaTime: number) => void;
     destroy: () => void;
+    // a mouse button is down on the canvas: a camera drag is in progress,
+    // even on frames where the pointer holds still
+    held: () => boolean;
 
     constructor(camera: Camera, target: HTMLElement) {
-
         // Orbit mode: rotate camera around the focal point
         const orbit = (dx: number, dy: number) => {
             const azim = camera.azim - dx * camera.scene.config.controls.orbitSensitivity;
@@ -31,7 +33,7 @@ class PointerController {
             // For panning to work at any zoom level, we use screen point to world projection
             // to work out how far we need to pan the pivotEntity in world space
             const c = camera.camera;
-            const distance = camera.distanceTween.value.distance * camera.sceneRadius / camera.fovFactor;
+            const distance = (camera.distanceTween.value.distance * camera.sceneRadius) / camera.fovFactor;
 
             c.screenToWorld(x, y, distance, fromWorldPoint);
             c.screenToWorld(x - dx, y - dy, distance, toWorldPoint);
@@ -43,20 +45,38 @@ class PointerController {
         };
 
         const zoom = (amount: number) => {
-            camera.setDistance(camera.distance - (camera.distance * 0.999 + 0.001) * amount * camera.scene.config.controls.zoomSensitivity, 2);
+            camera.setDistance(
+                camera.distance -
+                    (camera.distance * 0.999 + 0.001) * amount * camera.scene.config.controls.zoomSensitivity,
+                2
+            );
+        };
+
+        const pickFocalPoint = (event: MouseEvent) => {
+            const rect = target.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+                camera.pickFocalPoint(
+                    (event.clientX - rect.left) / rect.width,
+                    (event.clientY - rect.top) / rect.height
+                );
+            }
         };
 
         // mouse state
-        let pressedButton = -1;  // no button pressed, otherwise 0, 1, or 2
+        let pressedButton = -1; // no button pressed, otherwise 0, 1, or 2
         let x: number, y: number;
 
         // middle-mouse click-vs-drag tracking (for MMB single-click to focus)
         const CLICK_DRAG_THRESHOLD = 4;
-        let mmbStartX = 0, mmbStartY = 0, mmbDragged = false;
+        let mmbStartX = 0,
+            mmbStartY = 0,
+            mmbDragged = false;
 
         // touch state
-        let touches: { id: number, x: number, y: number}[] = [];
+        let touches: { id: number; x: number; y: number }[] = [];
         let midx: number, midy: number, midlen: number;
+
+        this.held = () => pressedButton !== -1;
 
         const pointerdown = (event: PointerEvent) => {
             if (event.pointerType === 'mouse') {
@@ -93,18 +113,26 @@ class PointerController {
 
         const pointerup = (event: PointerEvent) => {
             if (event.pointerType === 'mouse') {
-                // Only release if this is the button that was initially pressed
-                if (event.button === pressedButton) {
-                    // MMB tap (no significant movement) -> focus on cursor point (orbit only; fly uses MMB for zoom)
-                    if (pressedButton === 1 && camera.controlMode === 'orbit' && !mmbDragged) {
-                        camera.pickFocalPoint(event.offsetX / target.clientWidth, event.offsetY / target.clientHeight);
+                // Only release if this is the button that was initially pressed.
+                // pointercancel carries button -1, so it releases whatever is held
+                if (event.button === pressedButton || event.type === 'pointercancel') {
+                    // MMB tap (no significant movement) -> focus on cursor point (orbit only)
+                    if (
+                        pressedButton === 1 &&
+                        camera.controlMode === 'orbit' &&
+                        !mmbDragged &&
+                        event.type === 'pointerup'
+                    ) {
+                        pickFocalPoint(event);
                     }
                     pressedButton = -1;
-                    target.releasePointerCapture(event.pointerId);
+                    if (target.hasPointerCapture(event.pointerId)) {
+                        target.releasePointerCapture(event.pointerId);
+                    }
                 }
             } else {
-                touches = touches.filter(touch => touch.id !== event.pointerId);
-                if (touches.length === 0) {
+                touches = touches.filter((touch) => touch.id !== event.pointerId);
+                if (touches.length === 0 && target.hasPointerCapture(event.pointerId)) {
                     target.releasePointerCapture(event.pointerId);
                 }
             }
@@ -132,15 +160,25 @@ class PointerController {
                 y = event.offsetY;
 
                 if (camera.controlMode === 'fly') {
-                    // Fly mode: left-drag to look around, middle to zoom, right works same as orbit
+                    // Fly mode: left-drag to look around; middle and right work as
+                    // in orbit mode, with look in place of orbit
                     if (pressedButton === 0) {
                         look(dx, dy);
                     } else if (pressedButton === 1) {
-                        zoom(dy * -0.02);
+                        // middle button (Blender-style): look, Shift -> pan, Ctrl -> zoom
+                        const mod = event.shiftKey ? 'pan' : event.ctrlKey ? 'zoom' : 'look';
+
+                        if (mod === 'look') {
+                            look(dx, dy);
+                        } else if (mod === 'zoom') {
+                            zoom(dy * -0.02);
+                        } else {
+                            pan(x, y, dx, dy);
+                        }
                     } else if (pressedButton === 2) {
                         // Right button: same behavior as orbit mode
-                        const mod = event.shiftKey || event.ctrlKey ? 'look' :
-                            (event.altKey || event.metaKey ? 'zoom' : 'pan');
+                        const mod =
+                            event.shiftKey || event.ctrlKey ? 'look' : event.altKey || event.metaKey ? 'zoom' : 'pan';
 
                         if (mod === 'look') {
                             look(dx, dy);
@@ -165,11 +203,10 @@ class PointerController {
 
                     let mod: 'orbit' | 'pan' | 'zoom';
                     if (pressedButton === 2) {
-                        mod = event.shiftKey || event.ctrlKey ? 'orbit' :
-                            (event.altKey || event.metaKey ? 'zoom' : 'pan');
+                        mod =
+                            event.shiftKey || event.ctrlKey ? 'orbit' : event.altKey || event.metaKey ? 'zoom' : 'pan';
                     } else if (pressedButton === 1) {
-                        mod = event.shiftKey ? 'pan' :
-                            (event.ctrlKey ? 'zoom' : 'orbit');
+                        mod = event.shiftKey ? 'pan' : event.ctrlKey ? 'zoom' : 'orbit';
                     } else {
                         mod = 'orbit';
                     }
@@ -185,6 +222,11 @@ class PointerController {
             } else {
                 if (touches.length === 1) {
                     const touch = touches[0];
+                    // a touch whose pointerdown landed elsewhere (a tool overlay
+                    // that was then hidden) is not one of ours
+                    if (touch.id !== event.pointerId) {
+                        return;
+                    }
                     const dx = event.offsetX - touch.x;
                     const dy = event.offsetY - touch.y;
                     touch.x = event.offsetX;
@@ -196,7 +238,12 @@ class PointerController {
                         orbit(dx, dy);
                     }
                 } else if (touches.length === 2) {
-                    const touch = touches[touches.map(t => t.id).indexOf(event.pointerId)];
+                    const touch = touches[touches.map((t) => t.id).indexOf(event.pointerId)];
+                    // a touch whose pointerdown landed elsewhere (a tool overlay
+                    // that was then hidden) is not one of ours
+                    if (!touch) {
+                        return;
+                    }
                     touch.x = event.offsetX;
                     touch.y = event.offsetY;
 
@@ -213,7 +260,7 @@ class PointerController {
                         const p = camera.focalPoint.add(moveVec);
                         camera.setFocalPoint(p);
                     } else {
-                        pan(mx, my, (mx - midx), (my - midy));
+                        pan(mx, my, mx - midx, my - midy);
                         zoom((ml - midlen) * 0.01);
                     }
 
@@ -224,51 +271,35 @@ class PointerController {
             }
         };
 
-        // Distinguish a physical mouse wheel from a trackpad two-finger
-        // scroll. A single wheel event is unreliable (Magic Mouse, hi-res
-        // mice, and macOS Shift-remapping all confuse per-event heuristics),
-        // so we classify on the first event of a burst and let the rest of
-        // the burst inherit that label. A burst is a run of wheel events
-        // separated by less than BURST_GAP_MS - trackpads stream at ~60Hz
-        // (~16ms), wheels emit one event per notch (typically >>50ms apart).
-        const BURST_GAP_MS = 80;
-        let lastWheelTime = -Infinity;
-        let burstIsWheel = false;
+        // A physical mouse wheel and a trackpad two-finger swipe are
+        // indistinguishable from their wheel-event deltas alone - every
+        // per-event heuristic (wheelDelta % 120, deltaMode, fractional or
+        // diagonal deltas) misfires on hi-res mice and in momentum tails
+        // (see issue #919). The one reliable trackpad signal the platform
+        // gives us is the macOS-synthesized pinch: a wheel event with
+        // ctrlKey set while the physical Ctrl key is *not* held. So we no
+        // longer classify the device and instead drive everything from
+        // modifier keys, treating a bare scroll as zoom regardless of device:
+        //
+        // | Input                       | Action |
+        // |-----------------------------|--------|
+        // | Bare scroll (wheel / swipe) | zoom   |
+        // | Pinch (synthetic Ctrl)      | zoom   |
+        // | Physical Ctrl + scroll      | orbit  |
+        // | Shift + scroll              | pan    |
 
-        const classifyWheel = (event: WheelEvent) => {
-            // Firefox: physical wheels report line/page mode; trackpads report
-            // pixel mode. Firefox doesn't expose wheelDelta* so this is the
-            // only reliable signal on Firefox.
-            if (event.deltaMode !== WheelEvent.DOM_DELTA_PIXEL) {
-                return true;
-            }
-            // Chrome / Safari: the non-standard wheelDelta{X,Y} properties
-            // preserve the raw wheel-tick value (always multiples of ±120 per
-            // notch) regardless of macOS scroll smoothing applied to
-            // delta{X,Y}. Trackpads and Magic Mouse emit arbitrary values
-            // that are essentially never aligned to 120.
-            const e = event as WheelEvent & { wheelDeltaX?: number, wheelDeltaY?: number };
-            if (typeof e.wheelDeltaY === 'number' && e.wheelDeltaY !== 0) {
-                return e.wheelDeltaY % 120 === 0;
-            }
-            if (typeof e.wheelDeltaX === 'number' && e.wheelDeltaX !== 0) {
-                return e.wheelDeltaX % 120 === 0;
-            }
-            // Last-resort fallback for browsers without wheelDelta*.
-            const { deltaX, deltaY } = event;
-            if (deltaX !== 0 && deltaY !== 0) {
-                return false;
-            }
-            return Number.isInteger(deltaX) && Number.isInteger(deltaY);
+        // Track the physical Ctrl key so we can tell a real Ctrl+scroll
+        // (orbit) from a macOS pinch (zoom). Listeners live on window so they
+        // fire regardless of which element currently has focus.
+        let ctrlDown = false;
+        const keydown = (event: KeyboardEvent) => {
+            if (event.key === 'Control') ctrlDown = true;
+        };
+        const keyup = (event: KeyboardEvent) => {
+            if (event.key === 'Control') ctrlDown = false;
         };
 
         const wheel = (event: WheelEvent) => {
-            const now = performance.now();
-            if (now - lastWheelTime > BURST_GAP_MS) {
-                burstIsWheel = classifyWheel(event);
-            }
-            lastWheelTime = now;
-
             const { deltaX, deltaY } = event;
 
             // Some browsers (notably Safari/Firefox on macOS) remap a vertical
@@ -278,22 +309,38 @@ class PointerController {
             // zoom / fly movement.
             const wheelDelta = event.shiftKey && deltaY === 0 ? deltaX : deltaY;
 
+            // Synthetic Ctrl (macOS/Magic Mouse pinch) or Cmd: fine zoom.
+            // Physical Ctrl held down: orbit.
+            const isPinch = (event.ctrlKey && !ctrlDown) || event.metaKey;
+            const isOrbit = event.ctrlKey && ctrlDown;
+
             if (camera.controlMode === 'fly') {
-                // Fly mode: wheel moves forward/backward by moving focal point
-                const factor = camera.flySpeed * 0.01;
-                const worldTransform = camera.mainCamera.getWorldTransform();
-                const zAxis = worldTransform.getZ();
-                moveVec.copy(zAxis).mulScalar(wheelDelta * factor);
-                const p = camera.focalPoint.add(moveVec);
-                camera.setFocalPoint(p);
-            } else if (burstIsWheel) {
-                zoom(wheelDelta * -0.002);
-            } else if (event.ctrlKey || event.metaKey) {
-                zoom(deltaY * -0.02);
+                if (isOrbit) {
+                    look(deltaX, deltaY);
+                } else if (event.shiftKey) {
+                    pan(event.offsetX, event.offsetY, deltaX, deltaY);
+                } else if (camera.ortho) {
+                    // moving forward/backward has no visual effect in ortho
+                    // (ortho height derives from distance), so zoom instead,
+                    // with the same pinch/scroll factors as the orbit path
+                    zoom(isPinch ? deltaY * -0.02 : wheelDelta * -0.002);
+                } else {
+                    // Bare scroll / pinch: move focal point forward/backward
+                    const factor = camera.flySpeed * 0.01;
+                    const worldTransform = camera.mainCamera.getWorldTransform();
+                    const zAxis = worldTransform.getZ();
+                    moveVec.copy(zAxis).mulScalar(wheelDelta * factor);
+                    const p = camera.focalPoint.add(moveVec);
+                    camera.setFocalPoint(p);
+                }
+            } else if (isOrbit) {
+                orbit(deltaX, deltaY);
             } else if (event.shiftKey) {
                 pan(event.offsetX, event.offsetY, deltaX, deltaY);
+            } else if (isPinch) {
+                zoom(deltaY * -0.02);
             } else {
-                orbit(deltaX, deltaY);
+                zoom(wheelDelta * -0.002);
             }
 
             event.preventDefault();
@@ -308,7 +355,7 @@ class PointerController {
                 if (camera.controlMode === 'fly') {
                     camera.scene.events.fire('camera.setControlMode', 'orbit');
                 }
-                camera.pickFocalPoint(event.offsetX / target.clientWidth, event.offsetY / target.clientHeight);
+                pickFocalPoint(event);
             }
         };
 
@@ -334,6 +381,7 @@ class PointerController {
             flyUp = false;
             fastDown = false;
             slowDown = false;
+            ctrlDown = false;
         };
 
         // Helper to switch to fly mode when a fly key is pressed
@@ -396,7 +444,7 @@ class PointerController {
 
             if (forward || strafe || vertical) {
                 // Calculate speed modifier based on current modifier key state
-                const speedMod = fastDown ? 10 : (slowDown ? 0.1 : 1);
+                const speedMod = fastDown ? 10 : slowDown ? 0.1 : 1;
                 const factor = deltaTime * camera.flySpeed * speedMod;
                 const worldTransform = camera.worldTransform;
 
@@ -431,10 +479,15 @@ class PointerController {
 
         let destroy: () => void = null;
 
-        const wrap = (target: any, name: string, fn: any, options?: any) => {
-            const callback = (event: any) => {
+        const wrap = <T extends Event>(
+            target: EventTarget,
+            name: string,
+            fn: (event: T) => void,
+            options?: AddEventListenerOptions
+        ) => {
+            const callback = (event: Event) => {
                 camera.scene.events.fire('camera.controller', name);
-                fn(event);
+                fn(event as T);
             };
             target.addEventListener(name, callback, options);
             destroy = () => {
@@ -445,13 +498,27 @@ class PointerController {
 
         wrap(target, 'pointerdown', pointerdown);
         wrap(target, 'pointerup', pointerup);
+        // a cancelled touch gets no pointerup; without this its entry stays in
+        // `touches` and later gestures are misread
+        wrap(target, 'pointercancel', pointerup);
         wrap(target, 'pointermove', pointermove);
         wrap(target, 'wheel', wheel, { passive: false });
         wrap(target, 'dblclick', dblclick);
         wrap(window, 'blur', clearAllKeys);
 
+        // Registered directly (not via wrap) so physical-Ctrl tracking
+        // doesn't fire camera.controller on every keystroke. Capture phase
+        // ensures we see Ctrl keydown/keyup even when a focused UI element
+        // (dialogs, popups) calls stopPropagation() on key events - otherwise
+        // ctrlDown could go stale and a real Ctrl+wheel would be misread as a
+        // synthetic-Ctrl pinch.
+        window.addEventListener('keydown', keydown, { capture: true });
+        window.addEventListener('keyup', keyup, { capture: true });
+
         this.destroy = () => {
             destroy?.();
+            window.removeEventListener('keydown', keydown, { capture: true });
+            window.removeEventListener('keyup', keyup, { capture: true });
             events.off('camera.fly.forward', onFlyForward);
             events.off('camera.fly.backward', onFlyBackward);
             events.off('camera.fly.left', onFlyLeft);
