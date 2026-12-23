@@ -1,15 +1,13 @@
 # Stage 1: Build the application
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /app
 
 # Copy package.json and package-lock.json
 COPY package*.json ./
 
-# Install dependencies
-# Using npm install as it is generally more robust in local docker builds,
-# but npm ci is also fine if package-lock.json is perfectly in sync.
-RUN npm install
+# Install dependencies (prefer domestic mirror for fast & stable ACR builds, fallback to default)
+RUN npm install --registry=https://registry.npmmirror.com || npm install
 
 # Copy the rest of the application code
 COPY . .
